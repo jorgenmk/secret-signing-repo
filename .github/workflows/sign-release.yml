@@ -1,0 +1,100 @@
+name: Sign release
+
+# Signing stage, run in this PRIVATE repo / secret environment. It pulls the
+# unsigned artifact bundle produced by the public ncs-serial-modem build, signs
+# every layer with keys held in Vault, and publishes the signed images.
+#
+# Trust split:
+#   - the PUBLIC repo builds (untrusted, no keys) and uploads `unsigned-bundle`
+#   - this PRIVATE repo signs (keys in Vault, token only here) and publishes
+#
+# Required secrets:
+#   VAULT_ADDR, VAULT_TOKEN   Vault endpoint + a LEAST-PRIVILEGE token (transit
+#                             sign + key read only; never the root token)
+#   UPSTREAM_TOKEN            PAT with Actions:Read on the public repo, to fetch
+#                             its build artifact (the public repo's artifacts are
+#                             not readable with this repo's default GITHUB_TOKEN)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Run ID of the public-repo build to sign"
+        required: true
+      upstream_repo:
+        description: "owner/name of the public build repo"
+        required: true
+        default: "jorgenmk/ncs-serial-modem"
+
+jobs:
+  sign:
+    # DEMO: GitHub-hosted runner. PRODUCTION: a self-hosted runner inside the
+    # secret signing environment, e.g. runs-on: [self-hosted, secure-signing].
+    runs-on: ubuntu-24.04
+    # Gate signing behind a protected environment (configure required reviewers /
+    # branch restrictions on the 'signing' environment) so a human authorises
+    # which upstream build gets signed.
+    environment: signing
+    env:
+      VAULT_ADDR: ${{ secrets.VAULT_ADDR }}
+      VAULT_TOKEN: ${{ secrets.VAULT_TOKEN }}
+    steps:
+      - name: Checkout signing scripts (this repo)
+        uses: actions/checkout@v4
+
+      - name: Download unsigned bundle from the public build repo
+        uses: actions/download-artifact@v4
+        with:
+          name: unsigned-bundle
+          path: signing-out/unsigned
+          repository: ${{ inputs.upstream_repo }}
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.UPSTREAM_TOKEN }}
+
+      - name: Record provenance of what we are about to sign
+        run: |
+          echo "Signing artifact from ${{ inputs.upstream_repo }} run ${{ inputs.build_run_id }}" >&2
+          echo "  built against sdk-nrf $(grep -oE 'NCS_REVISION=\"[0-9a-f]+\"' signing-out/unsigned/manifest.env || echo '<unknown>')" >&2
+
+      - name: Install signing dependencies
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q --upgrade pip
+          /tmp/venv/bin/pip install -q imgtool intelhex cryptography pyyaml
+          wget -qO- https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor -o /usr/share/keyrings/hashicorp.gpg
+          echo "deb [signed-by=/usr/share/keyrings/hashicorp.gpg] https://apt.releases.hashicorp.com noble main" \
+            | sudo tee /etc/apt/sources.list.d/hashicorp.list >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq vault
+
+      - name: Fetch NCS signing helper scripts (pinned to the bundle's sdk-nrf revision)
+        run: |
+          . signing-out/unsigned/manifest.env
+          NRF_REV="${NCS_REVISION:?manifest.env has no NCS_REVISION}"
+          echo "Using sdk-nrf revision ${NRF_REV}"
+          mkdir -p /tmp/ncs-scripts
+          base="https://raw.githubusercontent.com/nrfconnect/sdk-nrf/${NRF_REV}/scripts/bootloader"
+          for s in hash.py validation_data.py provision.py generate_zip.py; do
+            curl -sfL "${base}/${s}" -o "/tmp/ncs-scripts/${s}"
+          done
+
+      - name: Sign release with Vault
+        env:
+          PYTHON: /tmp/venv/bin/python3
+          IMGTOOL: /tmp/venv/bin/imgtool
+          HASH_PY: /tmp/ncs-scripts/hash.py
+          VALIDATION_DATA_PY: /tmp/ncs-scripts/validation_data.py
+          PROVISION_PY: /tmp/ncs-scripts/provision.py
+          GENERATE_ZIP_PY: /tmp/ncs-scripts/generate_zip.py
+          MERGEHEX: ${{ github.workspace }}/scripts/signing/mergehex_min.py
+        run: |
+          ./scripts/signing/sign-release.sh
+          ./scripts/signing/package-app-fota.sh
+
+      - name: Publish signed artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-release
+          path: |
+            signing-out/release/
+            signing-out/fota/
+          if-no-files-found: error
