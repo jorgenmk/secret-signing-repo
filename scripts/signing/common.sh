@@ -1,36 +1,38 @@
 #!/usr/bin/env bash
 #
-# Shared configuration and helpers for the Vault-backed signing workflow.
-# Sourced by 01-vault-setup.sh, 02-build-initial.sh, 03-build-mcuboot.sh and
-# 04-sign-app.sh. Not meant to be run directly.
+# Shared configuration and helpers for the manual Vault-backed signing stage.
+# Sourced by sign-release.sh and package-app-fota.sh. Not meant to be run
+# directly.
 #
-# Override any of the variables below by exporting them before calling a script.
+# Run on a node in the secure signing environment, against an already
+# authenticated Vault session (see require_vault_session). Override any of the
+# path/parameter variables below by exporting them before calling a script; the
+# Vault key addresses are hardcoded (DEBUG keys).
 
 # --- Paths -------------------------------------------------------------------
 
 SIGN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-APP_DIR="${APP_DIR:-$(cd "${SIGN_DIR}/../.." && pwd)}"
-NCS_DIR="${NCS_DIR:-$(cd "${APP_DIR}/../.." && pwd)}"
+APP_DIR="${APP_DIR:-$(cd "${SIGN_DIR}/../.." && pwd)}"   # this repo (holds signing-out/)
 
-BOARD="${BOARD:-nrf9151dk/nrf9151/ns}"
+# Signing toolchain. By default these resolve to the vendored copies that
+# prepare-environment.sh fetches into scripts/signing/vendor/ - so the secure
+# environment needs only this kit plus a Python with the libraries listed in
+# vendor/requirements.txt (no NCS west workspace, no network). Override any path
+# with the matching env var.
+VENDOR_DIR="${VENDOR_DIR:-${SIGN_DIR}/vendor}"
 
 PYTHON="${PYTHON:-/Users/jokv/.defaultpyenv/bin/python3}"
-IMGTOOL="${IMGTOOL:-${NCS_DIR}/bootloader/mcuboot/scripts/imgtool.py}"
-MERGEHEX="${MERGEHEX:-${NCS_DIR}/zephyr/scripts/build/mergehex.py}"
+IMGTOOL="${IMGTOOL:-${VENDOR_DIR}/imgtool.py}"          # vendored from sdk-mcuboot
+MERGEHEX="${MERGEHEX:-${SIGN_DIR}/mergehex_min.py}"     # bundled in this repo
 
-# NSIB / B0 standalone bootloader scripts (used by the post-build signing flow).
-HASH_PY="${HASH_PY:-${NCS_DIR}/nrf/scripts/bootloader/hash.py}"
-VALIDATION_DATA_PY="${VALIDATION_DATA_PY:-${NCS_DIR}/nrf/scripts/bootloader/validation_data.py}"
-PROVISION_PY="${PROVISION_PY:-${NCS_DIR}/nrf/scripts/bootloader/provision.py}"
-GENERATE_ZIP_PY="${GENERATE_ZIP_PY:-${NCS_DIR}/nrf/scripts/bootloader/generate_zip.py}"
-
-# Build directories (kept separate so a bootloader rebuild can't clobber the
-# reference initial build).
-BUILD_DIR="${BUILD_DIR:-${APP_DIR}/build}"                       # initial full build (script 02)
-MCUBOOT_BUILD_DIR="${MCUBOOT_BUILD_DIR:-${APP_DIR}/build-mcuboot}" # bootloader rebuild (script 03)
+# NSIB / B0 bootloader helper scripts (vendored from sdk-nrf @ NCS_REVISION).
+HASH_PY="${HASH_PY:-${VENDOR_DIR}/bootloader/hash.py}"
+VALIDATION_DATA_PY="${VALIDATION_DATA_PY:-${VENDOR_DIR}/bootloader/validation_data.py}"
+PROVISION_PY="${PROVISION_PY:-${VENDOR_DIR}/bootloader/provision.py}"
+GENERATE_ZIP_PY="${GENERATE_ZIP_PY:-${VENDOR_DIR}/bootloader/generate_zip.py}"
 
 # Outputs and key material.
-KEYS_DIR="${KEYS_DIR:-${APP_DIR}/signing-keys}"   # exported public PEMs
+KEYS_DIR="${KEYS_DIR:-${APP_DIR}/signing-keys}"   # public PEMs fetched from Vault
 OUT_DIR="${OUT_DIR:-${APP_DIR}/signing-out}"      # bootloader_only.hex, signed apps, merged images
 
 # Build/sign separation directories:
@@ -39,27 +41,26 @@ RELEASE_DIR="${RELEASE_DIR:-${OUT_DIR}/release}"      # sign-release.sh output (
 FOTA_DIR="${FOTA_DIR:-${OUT_DIR}/fota}"               # package-app-fota.sh output (dfu_application.zip)
 MANIFEST_FILE_NAME="manifest.env"                      # signing parameters captured at build time
 
-# --- Signing parameters (must match across build and re-signing) -------------
+# --- Vault key addresses (hardcoded: nRF91 M1 / CELL / REV0 DEBUG keys) -------
+#
+# Manual signing against an already-authenticated Vault session. The scripts do
+# NOT manage VAULT_ADDR / VAULT_TOKEN - they use whatever the current `vault`
+# session provides (see require_vault_session). The key addresses are the DEBUG
+# keys, hardcoded here:
+#
+#   pubkeys : vault read  nRF91M1/CELL/REV0/debug/keys/{B0,MCUBOOT}
+#   sign    : vault write nRF91M1/CELL/REV0/debug/sign/{B0,MCUBOOT} \
+#               input=<b64> prehashed=true hash_algorithm=sha2-256
+VAULT_TRANSIT_MOUNT="nRF91M1/CELL/REV0/debug"
+# Single B0 / NSIB bootloader signing key (signs MCUboot S0/S1, feeds provisioning).
+NSIB_KEY_NAME="B0"
+NSIB_KEY_NAMES=("${NSIB_KEY_NAME}")
+# MCUboot key (signs the application image).
+MCUBOOT_KEY_NAME="MCUBOOT"
 
-SLOT_SIZE="${SLOT_SIZE:-0x6f000}"
-HEADER_SIZE="${HEADER_SIZE:-0x200}"
-ALIGN="${ALIGN:-4}"
-APP_VERSION_DEFAULT="${APP_VERSION_DEFAULT:-1.99.0+0}"
-MCUBOOT_VERSION_DEFAULT="${MCUBOOT_VERSION_DEFAULT:-0.0.0+0}"
-
-# --- Vault key names ---------------------------------------------------------
-
-VAULT_TRANSIT_MOUNT="${VAULT_TRANSIT_MOUNT:-transit}"
-# 4 NSIB / B0 keys (index 0 is the initial signing key; 1..3 are rotation/revocation reserves).
-NSIB_KEY_NAMES=(nsib_0 nsib_1 nsib_2 nsib_3)
-# 1 MCUboot key (verifies / signs the application image).
-MCUBOOT_KEY_NAME="${MCUBOOT_KEY_NAME:-mcuboot}"
-
-# Exported PEM paths derived from a Vault key name.
-nsib_priv_pem() { echo "${KEYS_DIR}/$1_priv.pem"; }
-nsib_pub_pem()  { echo "${KEYS_DIR}/$1_pub.pem"; }
-mcuboot_priv_pem() { echo "${KEYS_DIR}/${MCUBOOT_KEY_NAME}_priv.pem"; }
-mcuboot_pub_pem()  { echo "${KEYS_DIR}/${MCUBOOT_KEY_NAME}_pub.pem"; }
+# Public PEM paths derived from a Vault key name (fetched fresh from Vault).
+nsib_pub_pem()    { echo "${KEYS_DIR}/$1_pub.pem"; }
+mcuboot_pub_pem() { echo "${KEYS_DIR}/${MCUBOOT_KEY_NAME}_pub.pem"; }
 
 # --- Output formatting -------------------------------------------------------
 
@@ -85,69 +86,21 @@ require_python_imgtool() {
     require_file "${IMGTOOL}" "imgtool.py"
 }
 
-# Require VAULT_ADDR / VAULT_TOKEN in the environment and confirm the Vault is
-# reachable, unsealed, and the token is valid. Used by every script that talks
-# to Vault (01, 04, sign-release, vault-sign-nsib).
-require_vault_env() {
+# Confirm we have a usable, authenticated Vault session. We deliberately do NOT
+# manage VAULT_ADDR / VAULT_TOKEN here: this stage runs manually on a node in
+# the secure signing environment where the operator has already authenticated
+# (e.g. `vault login`, token in ~/.vault-token, with VAULT_ADDR pointing at the
+# right Vault). We just verify the session works and fail early otherwise.
+require_vault_session() {
     require_cmd vault "Install the Vault CLI (or an API-compatible one)."
     require_cmd jq "Install jq."
-    [ -n "${VAULT_ADDR:-}" ] || err \
-"VAULT_ADDR is not set. Point it at your Vault, e.g.:
-       export VAULT_ADDR=\"https://vault.example.com\""
-    [ -n "${VAULT_TOKEN:-}" ] || err "VAULT_TOKEN is not set. Export your Vault token."
-    export VAULT_ADDR VAULT_TOKEN
-    vault status >/dev/null 2>&1 || err "Vault at ${VAULT_ADDR} is not reachable or is sealed."
-    vault token lookup >/dev/null 2>&1 || err "VAULT_TOKEN is not valid for ${VAULT_ADDR}."
+    vault token lookup >/dev/null 2>&1 || err \
+"No authenticated Vault session. Authenticate first, e.g.:
+       export VAULT_ADDR=https://vault.example.com
+       vault login            # or export VAULT_TOKEN=...
+       then re-run this script."
 }
 
+# External NSIB signing helper, invoked by sign-release.sh to sign MCUboot S0/S1
+# with the Vault B0 key.
 VAULT_SIGN_NSIB="${VAULT_SIGN_NSIB:-${SIGN_DIR}/vault-sign-nsib.sh}"
-
-# Assemble the signing-key Kconfig -D arguments into the global KCONFIG_ARGS
-# array, adapting to what 01-vault-setup.sh exported:
-#   * NSIB private key present  -> sign in-build with the PEM (Python signer)
-#   * NSIB private key absent    -> sign via Vault (SECURE_BOOT_SIGNING_CUSTOM)
-#   * MCUboot private key present-> build signs the app with the PEM
-#   * MCUboot private key absent -> bake the public key, build app UNSIGNED
-#                                   (it is signed later by 04-sign-app.sh/Vault)
-# Arg 1: NSIB signing key index (0..3), default 0.
-build_kconfig_args() {
-    local sign_idx="${1:-0}"
-    local sign_name="${NSIB_KEY_NAMES[${sign_idx}]}"
-    KCONFIG_ARGS=()
-
-    # --- NSIB key list (revocation set): all NSIB pubs except the signing key.
-    local pub_list=""
-    local i
-    for i in "${!NSIB_KEY_NAMES[@]}"; do
-        [ "$i" -eq "${sign_idx}" ] && continue
-        pub_list="${pub_list:+${pub_list},}$(nsib_pub_pem "${NSIB_KEY_NAMES[$i]}")"
-    done
-    KCONFIG_ARGS+=( "-DSB_CONFIG_SECURE_BOOT_PUBLIC_KEY_FILES=\"${pub_list}\"" )
-
-    # --- NSIB signing: PEM (Python) or Vault (custom command).
-    if [ -f "$(nsib_priv_pem "${sign_name}")" ]; then
-        KEY_MODE_NSIB="export (PEM: $(nsib_priv_pem "${sign_name}"))"
-        KCONFIG_ARGS+=( "-DSB_CONFIG_SECURE_BOOT_SIGNING_KEY_FILE=\"$(nsib_priv_pem "${sign_name}")\"" )
-    else
-        KEY_MODE_NSIB="vault (transit key: ${sign_name})"
-        KCONFIG_ARGS+=(
-            "-DSB_CONFIG_SECURE_BOOT_SIGNING_CUSTOM=y"
-            "-DSB_CONFIG_SECURE_BOOT_SIGNING_COMMAND=\"${VAULT_SIGN_NSIB} ${sign_name}\""
-            "-DSB_CONFIG_SECURE_BOOT_SIGNING_PUBLIC_KEY=\"$(nsib_pub_pem "${sign_name}")\""
-        )
-    fi
-
-    # --- MCUboot app key: sign in-build (PEM) or bake pubkey + unsigned app.
-    if [ -f "$(mcuboot_priv_pem)" ]; then
-        KEY_MODE_APP="export (PEM: $(mcuboot_priv_pem))"
-        KCONFIG_ARGS+=( "-DSB_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"$(mcuboot_priv_pem)\"" )
-    else
-        KEY_MODE_APP="vault (pubkey baked, app built unsigned, signed by 04-sign-app.sh)"
-        KCONFIG_ARGS+=(
-            "-DSB_CONFIG_BOOT_SIGNATURE_KEY_FILE=\"$(mcuboot_pub_pem)\""
-            # Build the application image unsigned; Vault signs it afterwards.
-            # 'app' is the main application image name (see build/domains.yaml).
-            "-Dapp_CONFIG_MCUBOOT_GENERATE_UNSIGNED_IMAGE=y"
-        )
-    fi
-}

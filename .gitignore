@@ -1,2 +1,6 @@
 /signing-out/
 /signing-keys/
+
+# Fetched by prepare-environment.sh - reproducible from sdk-nrf/sdk-mcuboot.
+/scripts/signing/vendor/
+/signing-kit.zip
